@@ -6,6 +6,7 @@ import re
 import smtplib
 import subprocess
 import sys
+import traceback
 import unicodedata
 from datetime import datetime, timezone, timedelta
 from email import encoders
@@ -41,6 +42,11 @@ def mask_id(val: str) -> str:
     return f"***{s[-4:]}"
 
 
+def redact(text: str) -> str:
+    """Enmascara números largos (documento, órdenes) antes de publicarlos en logs o en el reporte."""
+    return re.sub(r"\d{6,}", lambda m: mask_id(m.group(0)), str(text or ""))
+
+
 def format_12h(hora_raw: str) -> tuple[str, str]:
     hh_mm = (hora_raw or "08:00")[:5]
     try:
@@ -50,6 +56,20 @@ def format_12h(hora_raw: str) -> tuple[str, str]:
         return hh_mm, f"{hh_12}:{mm_int:02d} {ampm}"
     except Exception:
         return hh_mm, hh_mm
+
+
+def hour_patterns(hora_24: str) -> list:
+    """Patrones para ubicar la hora exacta en el desplegable (sin confundir 2:00 pm con 12:00 pm)."""
+    try:
+        hh, mm = [int(x) for x in hora_24.split(":")[:2]]
+    except Exception:
+        return [re.compile(re.escape(hora_24), re.I)]
+    h12 = hh % 12 or 12
+    ap = "a" if hh < 12 else "p"
+    return [
+        re.compile(rf"(?:^|\D)0?{h12}:{mm:02d}\s*{ap}\.?\s*m\b", re.I),
+        re.compile(rf"(?:^|\D)0?{hh}:{mm:02d}(?!\d|\s*[ap]\.?\s*m)", re.I),
+    ]
 
 
 def normalize_text(text: str) -> str:
@@ -226,7 +246,9 @@ async def attempt_ui_booking(page, winning_slot: dict) -> tuple[bool, str]:
     """
     Agenda la cita en el formulario Angular (#/agendarcitag/...) verificando estrictamente
     que el especialista seleccionado sea la Dra. Yuliet Cárdenas.
+    Devuelve True solo si se llegó a enviar la confirmación final.
     """
+    submitted = False
     try:
         city_name = winning_slot["city_name"]
         ips_name = winning_slot["ips_name"]
@@ -270,7 +292,13 @@ async def attempt_ui_booking(page, winning_slot: dict) -> tuple[bool, str]:
 
         if jornada in ("M", "T"):
             jornada_regex = r"ma[ñn]ana" if jornada == "M" else r"tarde"
-            j_loc = page.locator(f"label:has-text(/{jornada_regex}/i), input[value='{jornada}']")
+            # Antes: "label:has-text(/regex/i)" no es un selector válido en Playwright y lanzaba
+            # una excepción, así que el agendamiento por la web nunca pasaba de este punto.
+            j_loc = (
+                page.locator("label")
+                .filter(has_text=re.compile(jornada_regex, re.I))
+                .or_(page.locator(f"input[value='{jornada}']"))
+            )
             for i in range(await j_loc.count()):
                 if await j_loc.nth(i).is_visible():
                     await j_loc.nth(i).click()
@@ -278,20 +306,40 @@ async def attempt_ui_booking(page, winning_slot: dict) -> tuple[bool, str]:
                     break
 
         y, m, d = [int(x) for x in fecha_str.split("-")]
+        clicked_day = False
         for _ in range(6):
+            # Si el calendario trae la fecha completa (aria-label), se exige día + mes + año;
+            # si no, se usa el número del día ignorando los días de otros meses.
             clicked_day = await page.evaluate(
-                """({day}) => {
+                """({day, month, year}) => {
+                    const strip = s => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+                    const ES = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
+                    const EN = ['january','february','march','april','may','june','july','august','september','october','november','december'];
+                    const dayRe = new RegExp('(^|\\\\D)0?' + day + '(\\\\D|$)');
                     const cells = Array.from(document.querySelectorAll('.ngb-dp-day:not(.disabled):not(.hidden)'));
+                    const labelled = cells.filter(c => c.getAttribute('aria-label'));
+                    if (labelled.length) {
+                        for (const cell of labelled) {
+                            const lbl = strip(cell.getAttribute('aria-label'));
+                            if (lbl.includes(String(year)) && (lbl.includes(ES[month - 1]) || lbl.includes(EN[month - 1]))
+                                && dayRe.test(lbl.replace(String(year), ' '))) {
+                                cell.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
                     for (const cell of cells) {
                         const txt = (cell.innerText || '').trim();
-                        if (txt === String(day) && !cell.classList.contains('text-muted')) {
+                        const outside = cell.classList.contains('text-muted') || cell.querySelector('.outside, .text-muted');
+                        if (txt === String(day) && !outside) {
                             cell.click();
                             return true;
                         }
                     }
                     return false;
                 }""",
-                {"day": d},
+                {"day": d, "month": m, "year": y},
             )
             if clicked_day:
                 break
@@ -299,35 +347,45 @@ async def attempt_ui_booking(page, winning_slot: dict) -> tuple[bool, str]:
             if await next_arrow.count() > 0 and await next_arrow.is_visible():
                 await next_arrow.click()
                 await page.wait_for_timeout(800)
+        if not clicked_day:
+            return False, f"No se encontró el día {fecha_str} en el calendario."
         await page.wait_for_timeout(2500)
 
+        # Hora exacta del cupo de la Dra. Yuliet; si no aparece, no se sigue (evita agendar otra hora).
         hour_ng = page.locator("ng-select:has(#cita-hour)")
-        if await hour_ng.count() > 0:
-            await hour_ng.first.click()
-            await page.wait_for_timeout(800)
-            opt_hr = page.locator(".ng-option", has_text=re.compile(re.escape(hora_ap), re.I))
-            if await opt_hr.count() == 0:
-                opt_hr = page.locator(".ng-option", has_text=re.compile(re.escape(hora_24), re.I))
-            if await opt_hr.count() > 0:
-                await opt_hr.first.click()
-                await page.wait_for_timeout(1500)
+        if await hour_ng.count() == 0:
+            return False, "No apareció el selector de hora en el formulario."
+        await hour_ng.first.click()
+        await page.wait_for_timeout(800)
+        opt_hr = None
+        for pat in hour_patterns(hora_24):
+            cand = page.locator(".ng-option", has_text=pat)
+            if await cand.count() > 0:
+                opt_hr = cand.first
+                break
+        if opt_hr is None:
+            return False, f"No apareció la hora {hora_ap} en el formulario."
+        await opt_hr.click()
+        await page.wait_for_timeout(1500)
 
         # VERIFICACIÓN ESTRICTA: SOLO SELECCIONAR SI ES LA DRA. YULIET CÁRDENAS
+        # (si no aparece el selector de especialista, no se confirma: podría quedar otro médico)
         spec_ng = page.locator("ng-select:has(#select-specialist)")
-        if await spec_ng.count() > 0:
-            await spec_ng.first.click()
-            await page.wait_for_timeout(800)
-            options_count = await page.locator(".ng-option").count()
-            matched_opt_idx = -1
-            for idx in range(options_count):
-                opt_txt = (await page.locator(".ng-option").nth(idx).inner_text()).strip()
-                if matches_yuliet_cardenas(opt_txt):
-                    matched_opt_idx = idx
-                    break
-            if matched_opt_idx < 0:
-                return False, "No apareció la Dra. Yuliet Cárdenas en el desplegable visual."
-            await page.locator(".ng-option").nth(matched_opt_idx).click()
-            await page.wait_for_timeout(1500)
+        if await spec_ng.count() == 0:
+            return False, "No apareció el selector de especialista; no se confirma por la web para no arriesgar otro médico."
+        await spec_ng.first.click()
+        await page.wait_for_timeout(800)
+        options_count = await page.locator(".ng-option").count()
+        matched_opt_idx = -1
+        for idx in range(options_count):
+            opt_txt = (await page.locator(".ng-option").nth(idx).inner_text()).strip()
+            if matches_yuliet_cardenas(opt_txt):
+                matched_opt_idx = idx
+                break
+        if matched_opt_idx < 0:
+            return False, "No apareció la Dra. Yuliet Cárdenas en el desplegable visual."
+        await page.locator(".ng-option").nth(matched_opt_idx).click()
+        await page.wait_for_timeout(1500)
 
         chk = page.locator("mat-icon:has-text('check_box_outline_blank')")
         if await chk.count() > 0 and await chk.first.is_visible():
@@ -341,17 +399,43 @@ async def attempt_ui_booking(page, winning_slot: dict) -> tuple[bool, str]:
 
         step4_btn = page.locator("#nextagenda_step4")
         if await step4_btn.count() > 0 and await step4_btn.first.is_visible():
+            # Desde aquí la solicitud ya salió: nada de lo que sigue debe provocar un segundo intento.
+            submitted = True
             await step4_btn.first.click()
-            await page.wait_for_timeout(6000)
-            await page.screenshot(path=CONFIRM_SCREENSHOT, full_page=True)
-            body_after = await page.inner_text("body")
-            if re.search(r"confirmaci[óo]n|exitosa|asignada|reservada|agendada", body_after, re.I):
-                return True, "Cita agendada y confirmada exitosamente por interfaz web."
+            try:
+                await page.wait_for_timeout(6000)
+                await page.screenshot(path=CONFIRM_SCREENSHOT, full_page=True)
+                body_after = await page.inner_text("body")
+                if re.search(r"confirmaci[óo]n|exitosa|asignada|reservada|agendada", body_after, re.I):
+                    return True, "Cita agendada y confirmada exitosamente por interfaz web."
+            except Exception:
+                pass
             return True, "Formulario de confirmación enviado."
 
         return False, "El botón final de confirmación (#nextagenda_step4) no estuvo habilitado."
     except Exception as e:
+        if submitted:
+            return True, f"Confirmación enviada por la web (aviso posterior: {e})"
         return False, f"Excepción en agendamiento UI: {e}"
+
+
+async def count_existing_appointments(page, headers: dict, cfg: dict, esp_id: str, prestacion_id: str) -> int:
+    """Cuántas citas activas tiene el paciente para esta prestación (sirve para no agendar dos veces)."""
+    res = await page.evaluate(
+        """async ({headers, docType, docNum, espId, prestacion}) => {
+            const u = `https://www.saludcolsubsidio.com/api/pacientes/v1.0/pacientes/consultaCitasMedicasEspecializacion?tipoId=${encodeURIComponent(docType)}&numId=${encodeURIComponent(docNum)}&espId=${encodeURIComponent(espId)}&prestacion=${encodeURIComponent(prestacion)}`;
+            const r = await fetch(u, {headers: {...headers, 'Cache-Control': 'no-cache'}});
+            return r.ok ? await r.json() : {};
+        }""",
+        {
+            "headers": headers,
+            "docType": cfg["doc_type_code"],
+            "docNum": cfg["username"],
+            "espId": esp_id,
+            "prestacion": prestacion_id,
+        },
+    )
+    return int((res or {}).get("totalCountPrestacion") or 0)
 
 
 async def attempt_api_booking_fallback(
@@ -532,21 +616,7 @@ async def run_check():
         print(f"[OK] Orden localizada: Medicina Familiar ({esp_id}) | Orden {masked_orden}")
 
         # 6. Verificar si ya existe cita agendada para esta prestación (evita doble agendamiento)
-        existing_check = await page.evaluate(
-            """async ({headers, docType, docNum, espId, prestacion}) => {
-                const u = `https://www.saludcolsubsidio.com/api/pacientes/v1.0/pacientes/consultaCitasMedicasEspecializacion?tipoId=${encodeURIComponent(docType)}&numId=${encodeURIComponent(docNum)}&espId=${encodeURIComponent(espId)}&prestacion=${encodeURIComponent(prestacion)}`;
-                const r = await fetch(u, {headers: {...headers, 'Cache-Control': 'no-cache'}});
-                return r.ok ? await r.json() : {};
-            }""",
-            {
-                "headers": captured_auth_headers,
-                "docType": cfg["doc_type_code"],
-                "docNum": cfg["username"],
-                "espId": esp_id,
-                "prestacion": prestacion_id,
-            },
-        )
-        if int(existing_check.get("totalCountPrestacion") or 0) > 0:
+        if await count_existing_appointments(page, captured_auth_headers, cfg, esp_id, prestacion_id) > 0:
             await browser.close()
             msg = f"Ya existe una cita activa agendada para Medicina Familiar (Orden {masked_orden}). No se realiza ningún cambio."
             print(f"[OK] {msg}")
@@ -790,7 +860,19 @@ async def run_check():
                     booked_ok = True
                     booking_note = f"Cita agendada automáticamente (Reserva #{reserva_id})."
 
-            if not booked_ok:
+            if not booked_ok and ui_ok:
+                # La web ya envió la confirmación: NO se reintenta por API (evita una segunda cita).
+                # Solo se pregunta al sistema si la cita quedó registrada.
+                try:
+                    await page.wait_for_timeout(3000)
+                    if await count_existing_appointments(page, captured_auth_headers, cfg, esp_id, prestacion_id) > 0:
+                        booked_ok = True
+                        booking_note = f"{ui_msg} Verificada en el sistema."
+                    else:
+                        booking_note = f"{ui_msg} No se pudo comprobar la reserva: revisa el portal."
+                except Exception as e:
+                    booking_note = f"{ui_msg} No se pudo comprobar la reserva ({e}): revisa el portal."
+            elif not booked_ok:
                 api_ok, api_res_id, api_msg = await attempt_api_booking_fallback(
                     page,
                     captured_auth_headers,
@@ -889,5 +971,27 @@ async def run_check():
         write_report(status_header, details_report)
 
 
+def main() -> None:
+    try:
+        asyncio.run(run_check())
+    except Exception as e:
+        # Cualquier fallo queda explicado en el log y en el reporte (sin números de documento ni de orden).
+        first_line = (str(e).strip().splitlines() or [""])[0]
+        error_txt = redact(f"{type(e).__name__}: {first_line}").replace("`", "'")[:300]
+        print(f"[ERROR] La verificación falló: {error_txt}")
+        print(redact(traceback.format_exc()))
+        try:
+            write_report(
+                "❌ Error en la verificación",
+                [
+                    f"`{error_txt}`",
+                    "Se volverá a intentar en el siguiente ciclo. El detalle está en el log de la ejecución (pestaña Actions).",
+                ],
+            )
+        except Exception:
+            pass
+        sys.exit(1)
+
+
 if __name__ == "__main__":
-    asyncio.run(run_check())
+    main()
