@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+    inputs:
+      probar_correo:
+        description: "Solo enviar un correo de prueba (no entra al portal)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -57,6 +62,7 @@ jobs:
           SMTP_SENDER: ${{ secrets.SMTP_SENDER }}
           SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
           SMTP_RECIPIENT: ${{ secrets.SMTP_RECIPIENT }}
+          PROBAR_CORREO: ${{ inputs.probar_correo }}
         run: python verificar_cita_colsubsidio.py
 
       # Se guarda también cuando la revisión falla, para que el reporte muestre el error.
