@@ -8,37 +8,47 @@ on:
 permissions:
   contents: write
 
+# Nunca dos revisiones al mismo tiempo (evita doble agendamiento y choques al hacer push).
+concurrency:
+  group: monitor-cita-colsubsidio
+  cancel-in-progress: false
+
 jobs:
   verificar-y-agendar:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       TZ: America/Bogota
     steps:
       - name: Descargar repositorio
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configurar Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
+      - name: Instalar dependencias de Python
+        id: deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          echo "playwright=$(python -c 'import importlib.metadata as m; print(m.version("playwright"))')" >> "$GITHUB_OUTPUT"
+
+      # La clave del caché lleva la versión de Playwright: si la versión cambia, se baja el
+      # Chromium que le corresponde. (Antes la clave era fija y se quedaba un navegador viejo.)
       - name: Cachear navegador Chromium
-        id: pw-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-chromium-v1
+          key: playwright-${{ runner.os }}-${{ steps.deps.outputs.playwright }}
 
-      - name: Instalar dependencias y navegador
-        run: |
-          pip install playwright
-          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
-            playwright install --with-deps chromium
-          else
-            playwright install-deps chromium
-          fi
+      # Si el navegador ya está en caché, no lo vuelve a descargar: solo instala las librerías del sistema.
+      - name: Instalar navegador Chromium
+        run: python -m playwright install --with-deps chromium
 
       - name: Verificar disponibilidad (agenda solo con Yuliet, avisa si hay otro médico)
+        id: verificar
         env:
           COLSUBSIDIO_USER: ${{ secrets.COLSUBSIDIO_USER }}
           COLSUBSIDIO_PASS: ${{ secrets.COLSUBSIDIO_PASS }}
@@ -49,7 +59,9 @@ jobs:
           SMTP_RECIPIENT: ${{ secrets.SMTP_RECIPIENT }}
         run: python verificar_cita_colsubsidio.py
 
+      # Se guarda también cuando la revisión falla, para que el reporte muestre el error.
       - name: Guardar estado de cita y reporte
+        if: ${{ !cancelled() && (steps.verificar.outcome == 'success' || steps.verificar.outcome == 'failure') }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -57,5 +69,6 @@ jobs:
           git add estado_cita.json reporte_cita_colsubsidio.md
           if ! git diff --staged --quiet; then
             git commit -m "chore: actualizar estado de cita Salud Colsubsidio ($(date +'%Y-%m-%d %H:%M'))"
+            git pull --rebase
             git push
           fi
