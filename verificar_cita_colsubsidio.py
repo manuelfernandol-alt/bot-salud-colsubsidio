@@ -236,16 +236,30 @@ def send_email_notification(cfg: dict, subject: str, html_body: str, screenshot_
                     server.starttls()
                     server.ehlo()
                 etapa = "inicio de sesión"
-                server.login(sender, password)
+                smtp_login(server, sender, password)
                 etapa = "envío"
                 server.sendmail(sender, recipients, payload)
                 enviado = True
         except Exception as e:
             if not enviado:  # si ya se envió, un fallo al cerrar no debe provocar un segundo correo
                 errores.append(f"{nombre} [{etapa}]: {smtp_error_text(e)}")
+                if isinstance(e, smtplib.SMTPAuthenticationError):
+                    break  # credenciales rechazadas: otro puerto no ayuda y solo suma intentos fallidos
                 continue
         return True, f"Notificación enviada por correo ({len(recipients)} destinatario(s))."
     return False, redact("Error enviando correo — " + " | ".join(errores))[:600]
+
+
+def smtp_login(server, user: str, password: str) -> None:
+    """Inicia sesión con un solo mecanismo (PLAIN) para que el error muestre el código real del servidor.
+    server.login() prueba varios mecanismos seguidos: si el servidor cierra la conexión después del primer
+    rechazo, el código real queda oculto detrás de 'Connection unexpectedly closed'."""
+    server.ehlo_or_helo_if_needed()
+    if "PLAIN" not in (server.esmtp_features.get("auth") or "").upper().split():
+        server.login(user, password)
+        return
+    server.user, server.password = user, password
+    server.auth("PLAIN", server.auth_plain)
 
 
 def smtp_error_text(e: Exception) -> str:
