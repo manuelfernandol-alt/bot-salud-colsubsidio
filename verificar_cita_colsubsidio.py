@@ -43,8 +43,9 @@ def mask_id(val: str) -> str:
 
 
 def redact(text: str) -> str:
-    """Enmascara números largos (documento, órdenes) antes de publicarlos en logs o en el reporte."""
-    return re.sub(r"\d{6,}", lambda m: mask_id(m.group(0)), str(text or ""))
+    """Enmascara correos y números largos (documento, órdenes) antes de publicarlos en logs o en el reporte."""
+    text = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "<correo>", str(text or ""))
+    return re.sub(r"\d{6,}", lambda m: mask_id(m.group(0)), text)
 
 
 def format_12h(hora_raw: str) -> tuple[str, str]:
@@ -214,21 +215,58 @@ def send_email_notification(cfg: dict, subject: str, html_body: str, screenshot_
             part.add_header("Content-Disposition", 'attachment; filename="confirmacion_cita_colsubsidio.png"')
             msg.attach(part)
 
-        try:
-            with smtplib.SMTP_SSL(cfg["smtp_server"], 465, timeout=30) as server:
-                server.ehlo()
-                server.login(sender, password)
-                server.sendmail(sender, recipients, msg.as_string())
-        except Exception:
-            with smtplib.SMTP(cfg["smtp_server"], cfg["smtp_port"], timeout=30) as server:
-                server.ehlo()
-                server.starttls()
-                server.ehlo()
-                server.login(sender, password)
-                server.sendmail(sender, recipients, msg.as_string())
-        return True, f"Notificación enviada por correo ({len(recipients)} destinatario(s))."
+        payload = msg.as_string()
     except Exception as e:
-        return False, f"Error enviando correo: {e}"
+        return False, redact(f"Error armando el correo: {type(e).__name__}: {e}")
+
+    # Se prueba SSL (465) y luego STARTTLS; se guarda el error de cada intento y la etapa donde falló.
+    intentos = (
+        ("SSL 465", lambda: smtplib.SMTP_SSL(cfg["smtp_server"], 465, timeout=30), False),
+        (f"STARTTLS {cfg['smtp_port']}", lambda: smtplib.SMTP(cfg["smtp_server"], cfg["smtp_port"], timeout=30), True),
+    )
+    errores = []
+    for nombre, conectar, usar_tls in intentos:
+        etapa = "conexión"
+        enviado = False
+        try:
+            with conectar() as server:
+                server.ehlo()
+                if usar_tls:
+                    etapa = "STARTTLS"
+                    server.starttls()
+                    server.ehlo()
+                etapa = "inicio de sesión"
+                server.login(sender, password)
+                etapa = "envío"
+                server.sendmail(sender, recipients, payload)
+                enviado = True
+        except Exception as e:
+            if not enviado:  # si ya se envió, un fallo al cerrar no debe provocar un segundo correo
+                errores.append(f"{nombre} [{etapa}]: {smtp_error_text(e)}")
+                continue
+        return True, f"Notificación enviada por correo ({len(recipients)} destinatario(s))."
+    return False, redact("Error enviando correo — " + " | ".join(errores))[:600]
+
+
+def smtp_error_text(e: Exception) -> str:
+    """Texto corto del error SMTP (código + mensaje del servidor cuando lo hay)."""
+    if isinstance(e, smtplib.SMTPResponseException):
+        detalle = e.smtp_error.decode("utf-8", "replace") if isinstance(e.smtp_error, bytes) else str(e.smtp_error)
+        return f"{type(e).__name__} {e.smtp_code}: {' '.join(detalle.split())}"
+    return f"{type(e).__name__}: {' '.join(str(e).split())}"
+
+
+def send_test_email() -> int:
+    """Modo 'probar correo': solo envía un correo de prueba (no entra al portal)."""
+    cfg = load_config()
+    html = (
+        "<p>Correo de prueba del monitor de citas de Salud Colsubsidio.</p>"
+        "<p>Si lo recibiste, los avisos por correo funcionan.</p>"
+        f"<p style='font-size:13px;color:#64748b;'>Enviado el {now_bogota().strftime('%Y-%m-%d %I:%M:%S %p')} (hora Colombia).</p>"
+    )
+    ok, msg = send_email_notification(cfg, "✅ Prueba de correo — Monitor de citas Salud Colsubsidio", html)
+    print(("[CORREO OK] " if ok else "[CORREO ERROR] ") + msg)
+    return 0 if ok else 1
 
 
 async def launch_browser(p):
@@ -767,7 +805,9 @@ async def run_check():
                 key_tuple = (s["doctor_name"], s["ips_name"], s["fecha"])
                 grouped.setdefault(key_tuple, []).append(h_ap)
 
-                sig_raw = f"{s['doctor_name']}|{s['code_ips']}|{s['fecha']}"
+                # "v2": las marcas anteriores se guardaron aunque el correo había fallado;
+                # con este prefijo dejan de contar y esos cupos se vuelven a avisar una vez.
+                sig_raw = f"v2|{s['doctor_name']}|{s['code_ips']}|{s['fecha']}"
                 sig_hash = hashlib.sha256(sig_raw.encode("utf-8")).hexdigest()[:16]
                 if sig_hash not in notified_hashes:
                     notified_hashes.add(sig_hash)
@@ -824,11 +864,15 @@ async def run_check():
   </div>
 </body>
 </html>"""
-                _, mail_msg = send_email_notification(cfg, subj, html_other)
+                mail_ok, mail_msg = send_email_notification(cfg, subj, html_other)
                 details.append(f"Aviso de otros médicos: {mail_msg}")
-                state["notified_other_hashes"] = sorted(list(notified_hashes))[-200:]
-                save_state(state)
-                print(f"[AVISO OTROS MEDICOS] {len(new_groups)} combinaciones nuevas notificadas sin agendar. ({mail_msg})")
+                if mail_ok:
+                    # Solo se marcan como avisados si el correo salió; si falló, se reintenta en el próximo ciclo.
+                    state["notified_other_hashes"] = sorted(list(notified_hashes))[-200:]
+                    save_state(state)
+                    print(f"[AVISO OTROS MEDICOS] {len(new_groups)} combinaciones nuevas avisadas por correo (sin agendar).")
+                else:
+                    print(f"[AVISO OTROS MEDICOS] {len(new_groups)} combinaciones nuevas sin agendar; el correo falló y se reintentará. ({mail_msg})")
             else:
                 details.append("Ya se había enviado aviso previo sobre estos mismos cupos de otros médicos (sin spam).")
                 print("[SIN YULIET] Siguen disponibles los mismos cupos con otros médicos ya notificados; esperando a Dra. Yuliet.")
@@ -972,6 +1016,8 @@ async def run_check():
 
 
 def main() -> None:
+    if str(os.environ.get("PROBAR_CORREO", "")).strip().lower() in ("1", "true", "yes", "si"):
+        sys.exit(send_test_email())
     try:
         asyncio.run(run_check())
     except Exception as e:
