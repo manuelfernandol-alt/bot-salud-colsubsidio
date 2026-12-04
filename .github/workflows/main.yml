@@ -73,7 +73,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           touch estado_cita.json reporte_cita_colsubsidio.md
           git add estado_cita.json reporte_cita_colsubsidio.md
-          if ! git diff --staged --quiet; then
+          # Solo se guarda si cambió algo más que la hora de "Última verificación"
+          # (con revisiones cada 15 minutos evita ~100 commits al día sin novedades).
+          cambios=$(git diff --staged -U0 | grep '^[+-]' | grep -v '^+++\|^---' | grep -v 'Última verificación' || true)
+          if [ -n "$cambios" ]; then
             git commit -m "chore: actualizar estado de cita Salud Colsubsidio ($(date +'%Y-%m-%d %H:%M'))"
             git pull --rebase
             git push
