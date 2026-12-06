@@ -35,6 +35,12 @@ BOGOTA_TZ = timezone(timedelta(hours=-5))
 RETRY_WAIT_SECONDS = 60
 BOOKING_STARTED = False  # una vez que se intenta agendar, nunca se reintenta (evita citas dobles)
 
+# Resumen por correo: uno automático al día (primera revisión desde esta hora) y otro cuando se pide desde Run workflow.
+RESUMEN_HORA = 7
+LAST_REPORT = None   # (estado, detalles) de la última revisión, para el resumen
+LAST_SLOTS = None    # todos los horarios encontrados en la última revisión (None si no se llegó a revisar agenda)
+LAST_CENTERS = 0
+
 
 def now_bogota() -> datetime:
     return datetime.now(BOGOTA_TZ)
@@ -143,6 +149,8 @@ def save_state(state: dict) -> None:
 
 
 def write_report(status_title: str, details_lines: list[str]) -> str:
+    global LAST_REPORT
+    LAST_REPORT = (status_title, list(details_lines))
     ts = now_bogota().strftime("%Y-%m-%d %I:%M:%S %p (Hora Colombia)")
     md = [
         "# 🩺 Monitor Cita Medicina Familiar — Salud Colsubsidio",
@@ -806,6 +814,8 @@ async def run_check():
         all_slots = scan_result.get("allSlots") or []
         cities_count = scan_result.get("citiesCount", 0)
         centers_count = scan_result.get("centersCount", 0)
+        global LAST_SLOTS, LAST_CENTERS
+        LAST_SLOTS, LAST_CENTERS = all_slots, centers_count
 
         # Separar cupos de la Dra. Yuliet Cárdenas vs otros médicos
         yuliet_slots = [s for s in all_slots if matches_yuliet_cardenas(s.get("doctor_name", ""))]
@@ -1049,6 +1059,105 @@ async def run_check():
         write_report(status_header, details_report)
 
 
+_DIAS = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
+_MESES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+
+
+def fecha_corta(fecha: str) -> str:
+    try:
+        d = datetime.strptime(fecha[:10], "%Y-%m-%d")
+        return f"{_DIAS[d.weekday()]} {d.day} {_MESES[d.month - 1]}"
+    except Exception:
+        return fecha
+
+
+def _bloque_horarios(slots: list, max_fechas: int = 8, max_horas: int = 8) -> str:
+    """HTML con los horarios agrupados por médico → sede → fecha (lo más próximo primero)."""
+    import html as _h
+    por_medico = {}
+    for s in slots:
+        por_medico.setdefault(s.get("doctor_name") or "Médico sin nombre", {}).setdefault(
+            (s.get("ips_name") or "", s.get("ips_address") or s.get("city_name") or ""), {}
+        ).setdefault(s.get("fecha") or "", set()).add(s.get("hora_raw") or "")
+    medicos = sorted(por_medico.items(), key=lambda kv: min(f for sedes in kv[1].values() for f in sedes))
+    partes = []
+    for medico, sedes in medicos:
+        total = sum(len(h) for fechas in sedes.values() for h in fechas.values())
+        partes.append(f"<h4 style='margin:16px 0 4px;color:#0f172a;'>{_h.escape(medico.title())} "
+                      f"<span style='font-weight:normal;color:#64748b;'>({total} horarios)</span></h4>")
+        for (sede, direccion), fechas in sorted(sedes.items(), key=lambda kv: min(kv[1])):
+            partes.append(f"<div style='color:#334155;margin:2px 0 4px;'>📍 <b>{_h.escape(sede)}</b>"
+                          + (f" — {_h.escape(direccion)}" if direccion else "") + "</div><ul style='margin:0 0 8px;'>")
+            fechas_ord = sorted(fechas.items())
+            for fecha, horas in fechas_ord[:max_fechas]:
+                hs = [format_12h(h)[1] for h in sorted(horas)]
+                extra = f" y {len(hs) - max_horas} más" if len(hs) > max_horas else ""
+                partes.append(f"<li><b>{fecha_corta(fecha)}</b>: {', '.join(hs[:max_horas])}{extra}</li>")
+            if len(fechas_ord) > max_fechas:
+                partes.append(f"<li style='color:#64748b;'>…y {len(fechas_ord) - max_fechas} días más</li>")
+            partes.append("</ul>")
+    return "".join(partes)
+
+
+def build_summary(status: str, details: list, slots, centers: int) -> tuple[str, str]:
+    """Asunto y HTML del correo de resumen con todo lo que encontró la última revisión."""
+    import html as _h
+    ts = now_bogota().strftime("%Y-%m-%d %I:%M %p")
+    def limpiar(t) -> str:
+        # Quita el formato markdown (** y `) pero conserva el enmascarado ***1234 de los números.
+        t = re.sub(r"\*{3}(?=\d)", "\x00", str(t))
+        return _h.escape(re.sub(r"[*`]", "", t).replace("\x00", "***"))
+    cuerpo = [f"<p style='font-size:15px;'><b>Estado:</b> {limpiar(status)}</p>"]
+    if slots is None:
+        subject = "📋 Resumen de citas Colsubsidio — " + re.sub(r"[*`]", "", status)[:80]
+    else:
+        yuliet = [s for s in slots if matches_yuliet_cardenas(s.get("doctor_name", ""))]
+        otros = [s for s in slots if not matches_yuliet_cardenas(s.get("doctor_name", ""))]
+        subject = (f"📋 Resumen de citas Colsubsidio — Dra. Yuliet: {len(yuliet)} cupos · "
+                   f"otros médicos: {len(otros)} horarios")
+        cuerpo.append("<h3 style='margin:18px 0 4px;color:#15803d;'>Dra. Yuliet Cárdenas</h3>")
+        cuerpo.append(_bloque_horarios(yuliet) if yuliet else
+                      "<p style='color:#475569;'>Sin cupos por ahora. El bot la sigue vigilando y agenda apenas aparezca uno.</p>")
+        cuerpo.append(f"<h3 style='margin:22px 0 4px;color:#0369a1;'>Otros médicos "
+                      f"<span style='font-weight:normal;color:#64748b;'>({len(otros)} horarios en {centers} sedes — no se agendan)</span></h3>")
+        cuerpo.append(_bloque_horarios(otros) if otros else "<p style='color:#475569;'>No hay horarios con otros médicos.</p>")
+    if details:
+        cuerpo.append("<h4 style='margin:22px 0 4px;color:#334155;'>Detalle de la revisión</h4><ul style='color:#475569;'>"
+                      + "".join(f"<li>{limpiar(d)}</li>" for d in details) + "</ul>")
+    html_body = f"""<!DOCTYPE html>
+<html lang="es"><body style="font-family: system-ui, sans-serif; background:#f8fafc; padding:24px;">
+<div style="max-width:680px; margin:0 auto; background:#ffffff; border-radius:12px; border:1px solid #cbd5e1; overflow:hidden;">
+  <div style="background:#0f766e; color:#ffffff; padding:18px 20px;">
+    <h2 style="margin:0; font-size:19px;">📋 Resumen de citas — Medicina Familiar (Salud Colsubsidio)</h2>
+    <div style="font-size:13px; opacity:.9;">Revisado el {ts} (hora Colombia)</div>
+  </div>
+  <div style="padding:20px; color:#1e293b; line-height:1.5;">{''.join(cuerpo)}
+    <p style="font-size:12px; color:#94a3b8; margin-top:24px;">Resumen automático diario. Los cupos cambian rápido: confirma en el portal antes de ir.</p>
+  </div>
+</div></body></html>"""
+    return subject, html_body
+
+
+def maybe_send_summary(forced: bool) -> None:
+    """Envía el resumen si se pidió desde Run workflow, o una vez al día desde RESUMEN_HORA."""
+    ahora = now_bogota()
+    hoy = ahora.strftime("%Y-%m-%d")
+    state = load_state()
+    if not forced and (ahora.hour < RESUMEN_HORA or state.get("ultimo_resumen") == hoy):
+        return
+    if LAST_REPORT is None:
+        return
+    try:
+        subject, html_body = build_summary(LAST_REPORT[0], LAST_REPORT[1], LAST_SLOTS, LAST_CENTERS)
+        ok, msg = send_email_notification(load_config(), subject, html_body)
+    except Exception as e:
+        ok, msg = False, redact(f"Error armando el resumen: {type(e).__name__}: {e}")
+    print(f"[RESUMEN] {msg}")
+    if ok and ahora.hour >= RESUMEN_HORA:
+        state["ultimo_resumen"] = hoy
+        save_state(state)
+
+
 def portal_transitorio(e: Exception) -> bool:
     """Fallas del portal que se arreglan solas: lentitud, o una página HTML (caído/mantenimiento) en vez de datos."""
     if isinstance(e, PlaywrightTimeoutError):
@@ -1064,6 +1173,8 @@ def main() -> None:
         for intento in (1, 2):
             try:
                 asyncio.run(run_check())
+                forced = str(os.environ.get("ENVIAR_RESUMEN", "")).strip().lower() in ("1", "true", "yes", "si")
+                maybe_send_summary(forced)
                 break
             except Exception as e:
                 if not portal_transitorio(e) or BOOKING_STARTED:
