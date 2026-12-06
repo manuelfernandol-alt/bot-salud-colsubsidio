@@ -9,6 +9,10 @@ on:
         description: "Solo enviar un correo de prueba (no entra al portal)"
         type: boolean
         default: false
+      enviar_resumen:
+        description: "Revisar ahora y enviar resumen de citas por correo"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -63,6 +67,7 @@ jobs:
           SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
           SMTP_RECIPIENT: ${{ secrets.SMTP_RECIPIENT }}
           PROBAR_CORREO: ${{ inputs.probar_correo }}
+          ENVIAR_RESUMEN: ${{ inputs.enviar_resumen }}
         run: python verificar_cita_colsubsidio.py
 
       # Se guarda también cuando la revisión falla, para que el reporte muestre el error.
