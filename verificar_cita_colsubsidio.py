@@ -6,6 +6,7 @@ import re
 import smtplib
 import subprocess
 import sys
+import time
 import traceback
 import unicodedata
 from datetime import datetime, timezone, timedelta
@@ -14,6 +15,7 @@ from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from playwright.async_api import async_playwright
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -28,6 +30,10 @@ REPORT_MD = os.path.join(BASE_DIR, "reporte_cita_colsubsidio.md")
 CONFIRM_SCREENSHOT = os.path.join(BASE_DIR, "cita_confirmada.png")
 
 BOGOTA_TZ = timezone(timedelta(hours=-5))
+
+# Si el portal está lento (sobre todo de madrugada), se reintenta una vez dentro de la misma revisión.
+RETRY_WAIT_SECONDS = 60
+BOOKING_STARTED = False  # una vez que se intenta agendar, nunca se reintenta (evita citas dobles)
 
 
 def now_bogota() -> datetime:
@@ -619,7 +625,7 @@ async def run_check():
         await page.click("button.button-next")
 
         # 2. Seleccionar Afiliados a Famisanar
-        await page.wait_for_selector("button:has-text('Ingresar')", timeout=35000)
+        await page.wait_for_selector("button:has-text('Ingresar')", timeout=45000)
         await page.wait_for_timeout(4000)
         await page.locator("button:has-text('Ingresar')").nth(0).click()
 
@@ -631,7 +637,7 @@ async def run_check():
             pass
 
         # 4. Ir a Órdenes Pendientes
-        await page.wait_for_selector("#btnmenuLateral23", timeout=25000)
+        await page.wait_for_selector("#btnmenuLateral23", timeout=45000)
         await page.wait_for_timeout(1500)
         await page.click("#btnmenuLateral23")
         await page.wait_for_timeout(5000)
@@ -686,7 +692,7 @@ async def run_check():
                 }
             }"""
         )
-        await page.wait_for_selector("button:has-text('Agendar Cita')", timeout=20000)
+        await page.wait_for_selector("button:has-text('Agendar Cita')", timeout=45000)
         await page.wait_for_timeout(1200)
         await page.locator("button:has-text('Agendar Cita')").first.click()
         await page.wait_for_timeout(5000)
@@ -909,6 +915,8 @@ async def run_check():
         reserva_id = ""
 
         if cfg["auto_book"]:
+            global BOOKING_STARTED
+            BOOKING_STARTED = True
             ui_ok, ui_msg = await attempt_ui_booking(page, winner)
             if captured_reserva_response:
                 cod = ((captured_reserva_response.get("resultado") or [{}])[0]).get("codigo", "")
@@ -1033,7 +1041,23 @@ def main() -> None:
     if str(os.environ.get("PROBAR_CORREO", "")).strip().lower() in ("1", "true", "yes", "si"):
         sys.exit(send_test_email())
     try:
-        asyncio.run(run_check())
+        for intento in (1, 2):
+            try:
+                asyncio.run(run_check())
+                break
+            except PlaywrightTimeoutError as e:
+                if BOOKING_STARTED:
+                    raise  # nunca se reintenta después de intentar agendar
+                first_line = (str(e).strip().splitlines() or [""])[0]
+                if intento == 1:
+                    print(f"[PORTAL LENTO] {redact(first_line)} — se reintenta en {RETRY_WAIT_SECONDS} s.")
+                    time.sleep(RETRY_WAIT_SECONDS)
+                    continue
+                # Segundo intento también lento: no es un fallo del bot. Se deja el reporte anterior
+                # y la ejecución termina bien (sin correo de "Run failed"); se revisa en el siguiente ciclo.
+                print(f"::warning::Portal de Colsubsidio lento o no disponible (2 intentos): {redact(first_line)}")
+                print("[PORTAL LENTO] Se volverá a revisar en el siguiente ciclo.")
+                return
     except Exception as e:
         # Cualquier fallo queda explicado en el log y en el reporte (sin números de documento ni de orden).
         first_line = (str(e).strip().splitlines() or [""])[0]
