@@ -483,7 +483,11 @@ async def count_existing_appointments(page, headers: dict, cfg: dict, esp_id: st
         """async ({headers, docType, docNum, espId, prestacion}) => {
             const u = `https://www.saludcolsubsidio.com/api/pacientes/v1.0/pacientes/consultaCitasMedicasEspecializacion?tipoId=${encodeURIComponent(docType)}&numId=${encodeURIComponent(docNum)}&espId=${encodeURIComponent(espId)}&prestacion=${encodeURIComponent(prestacion)}`;
             const r = await fetch(u, {headers: {...headers, 'Cache-Control': 'no-cache'}});
-            return r.ok ? await r.json() : {};
+            if (!r.ok) return {};
+            const t = await r.text();
+            try { return JSON.parse(t); } catch (e) {
+                throw new Error('PORTAL_NO_DISPONIBLE: el portal respondió una página en vez de datos (HTTP ' + r.status + ')');
+            }
         }""",
         {
             "headers": headers,
@@ -704,7 +708,15 @@ async def run_check():
                 const base = 'https://www.saludcolsubsidio.com/api/informacion/v1.0/agendamiento/informacion/';
 
                 const citiesUrl = `${base}centrosmedicos/ciudades?espId=${encodeURIComponent(espId)}&prestacion=${encodeURIComponent(prestacion)}&identificacion=${encodeURIComponent(pacienteId)}&codigoConvenio=${encodeURIComponent(convenio)}&tipoCita=orden-clinica&tipoPaciente=pos&tipoCobertura=C`;
-                const citiesRes = await (await fetch(citiesUrl, {headers: h})).json();
+                // Si el portal está caído o en mantenimiento devuelve una página HTML en vez de JSON.
+                const leerJSON = async (url) => {
+                    const r = await fetch(url, {headers: h});
+                    const t = await r.text();
+                    try { return JSON.parse(t); } catch (e) {
+                        throw new Error('PORTAL_NO_DISPONIBLE: el portal respondió una página en vez de datos (HTTP ' + r.status + ')');
+                    }
+                };
+                const citiesRes = await leerJSON(citiesUrl);
                 const rawCities = citiesRes.obtenerIps || [];
                 if (!rawCities.length) {
                     return {citiesCount: 0, centersCount: 0, allSlots: []};
@@ -726,7 +738,7 @@ async def run_check():
 
                 for (const city of cities) {
                     const mcUrl = `${base}centrosmedicos?ciudad=${encodeURIComponent(city.id)}&especialidad=${encodeURIComponent(espId)}&codigoConvenio=${encodeURIComponent(convenio)}&prestacion=${encodeURIComponent(prestacion)}&identificacion=${encodeURIComponent(pacienteId)}&tipoCita=orden-clinica&tipoPaciente=pos&tipoCobertura=C`;
-                    const mcRes = await (await fetch(mcUrl, {headers: h})).json();
+                    const mcRes = await leerJSON(mcUrl);
                     const centers = mcRes.obtenerIps || [];
                     centersCount += centers.length;
 
@@ -1037,6 +1049,14 @@ async def run_check():
         write_report(status_header, details_report)
 
 
+def portal_transitorio(e: Exception) -> bool:
+    """Fallas del portal que se arreglan solas: lentitud, o una página HTML (caído/mantenimiento) en vez de datos."""
+    if isinstance(e, PlaywrightTimeoutError):
+        return True
+    txt = str(e)
+    return "PORTAL_NO_DISPONIBLE" in txt or "is not valid JSON" in txt or "Unexpected token '<'" in txt
+
+
 def main() -> None:
     if str(os.environ.get("PROBAR_CORREO", "")).strip().lower() in ("1", "true", "yes", "si"):
         sys.exit(send_test_email())
@@ -1045,8 +1065,8 @@ def main() -> None:
             try:
                 asyncio.run(run_check())
                 break
-            except PlaywrightTimeoutError as e:
-                if BOOKING_STARTED:
+            except Exception as e:
+                if not portal_transitorio(e) or BOOKING_STARTED:
                     raise  # nunca se reintenta después de intentar agendar
                 first_line = (str(e).strip().splitlines() or [""])[0]
                 if intento == 1:
