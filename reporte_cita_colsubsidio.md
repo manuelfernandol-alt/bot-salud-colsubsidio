@@ -1,13 +1,11 @@
 # 🩺 Monitor Cita Medicina Familiar — Salud Colsubsidio
 
-- **Última verificación:** 2026-12-08 11:16:43 PM (Hora Colombia)
+- **Última verificación:** 2026-12-09 12:01:02 AM (Hora Colombia)
 - **Agendamiento automático exclusivo con:** Dra. Yuliet Cárdenas
 - **Otros médicos:** Solo aviso informativo (sin agendar)
-- **Estado actual:** 🔔 Hay cupos con otro médico (527 horarios), pero 0 con la Dra. Yuliet Cárdenas — NO se agendó
+- **Estado actual:** ⏳ Sin agenda habilitada todavía (0 cupos abiertos en Medicina Familiar)
 
 ## Detalle de la revisión
-- Orden activa verificada: *****4681**.
-- Centros médicos con agenda: 3 | Horarios totales con otros médicos: 527.
-- Otros profesionales disponibles: **EDNA SANDOVAL GUTIERREZ, GINNA ALVAREZ RIVEROS, PAULA MAHECHA FORERO**.
-- **Acción tomada:** NO se agendó automáticamente (reservado exclusivamente para la Dra. Yuliet Cárdenas).
-- Ya se había enviado aviso previo sobre estos mismos cupos de otros médicos (sin spam).
+- Orden activa verificada: *****4681** (*Medicina Familiar*).
+- El portal responde actualmente: *"De momento ese servicio no está disponible por este canal"*.
+- Se volverá a revisar automáticamente en el siguiente ciclo.
