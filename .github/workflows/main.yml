@@ -29,8 +29,12 @@ jobs:
     env:
       TZ: America/Bogota
     steps:
+      # Siempre la versión más reciente de main (si la revisión esperó en cola detrás de otra,
+      # así arranca con el estado que esa otra acaba de guardar).
       - name: Descargar repositorio
         uses: actions/checkout@v7
+        with:
+          ref: main
 
       - name: Configurar Python
         uses: actions/setup-python@v7
@@ -77,12 +81,35 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           touch estado_cita.json reporte_cita_colsubsidio.md
-          git add estado_cita.json reporte_cita_colsubsidio.md
-          # Solo se guarda si cambió algo más que la hora de "Última verificación"
-          # (con revisiones cada 15 minutos evita ~100 commits al día sin novedades).
-          cambios=$(git diff --staged -U0 | grep '^[+-]' | grep -v '^+++\|^---' | grep -v 'Última verificación' || true)
-          if [ -n "$cambios" ]; then
-            git commit -m "chore: actualizar estado de cita Salud Colsubsidio ($(date +'%Y-%m-%d %H:%M'))"
-            git pull --rebase
-            git push
-          fi
+          mkdir -p /tmp/nuevo
+          cp estado_cita.json reporte_cita_colsubsidio.md /tmp/nuevo/
+          # Se guarda siempre encima de la versión más nueva de main: así nunca hay conflictos
+          # si otra revisión guardó mientras esta corría. El reporte nuevo reemplaza al anterior
+          # y del estado se conservan las marcas de aviso de ambas versiones.
+          for intento in 1 2 3; do
+            git fetch -q origin main
+            git checkout -q -B main origin/main
+            cp /tmp/nuevo/reporte_cita_colsubsidio.md .
+            if jq -e . estado_cita.json >/dev/null 2>&1 && jq -e . /tmp/nuevo/estado_cita.json >/dev/null 2>&1; then
+              jq -s -f .github/unir_estado.jq estado_cita.json /tmp/nuevo/estado_cita.json > /tmp/estado_unido.json
+              mv /tmp/estado_unido.json estado_cita.json
+            else
+              cp /tmp/nuevo/estado_cita.json .
+            fi
+            git add estado_cita.json reporte_cita_colsubsidio.md
+            # Solo se guarda si cambió algo más que la hora de "Última verificación"
+            # (con revisiones cada 15 minutos evita ~100 commits al día sin novedades).
+            cambios=$(git diff --staged -U0 | grep '^[+-]' | grep -v '^+++\|^---' | grep -v 'Última verificación' || true)
+            if [ -z "$cambios" ]; then
+              echo "Sin cambios que guardar."
+              exit 0
+            fi
+            git commit -q -m "chore: actualizar estado de cita Salud Colsubsidio ($(date +'%Y-%m-%d %H:%M'))"
+            if git push -q origin main; then
+              echo "Estado guardado."
+              exit 0
+            fi
+            echo "El repositorio cambió mientras se guardaba; reintento $intento de 3..."
+            sleep 5
+          done
+          echo "::warning::No se pudo guardar el reporte tras 3 intentos; se guardará en la próxima revisión."
